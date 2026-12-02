@@ -1,11 +1,18 @@
 #include "estimation/target_estimator.hpp"
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <exception>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <string>
+#include <vector>
 
+#include <eigen3/Eigen/Eigenvalues>
 #include <omp.h>
 #include <opencv2/core/types.hpp>
 
@@ -14,6 +21,10 @@
 namespace rmcs_energy_trace_v2::estimation {
 
 namespace {
+
+constexpr double kRadToDeg = 180. / std::numbers::pi;
+constexpr double kDepthMaxCenterDeviationM = 0.008;
+constexpr double kDepthMaxAxisDeviationDeg = 5.0;
 
 auto to_roi(const cv::Rect2f& box, const geometry::Camera& camera) -> cv::Rect2i {
     const auto rect = cv::Rect2i{
@@ -43,6 +54,35 @@ auto pick_nearest_center(
     return best;
 }
 
+Eigen::Isometry3d fuse_poses(const std::vector<Eigen::Isometry3d>& poses) {
+    Eigen::Vector3d mean_translation = Eigen::Vector3d::Zero();
+    Eigen::Matrix4d scatter = Eigen::Matrix4d::Zero();
+    for (const auto& pose : poses) {
+        mean_translation += pose.translation();
+        const Eigen::Quaterniond q{pose.linear()};
+        const Eigen::Vector4d v{q.w(), q.x(), q.y(), q.z()};
+        scatter += v * v.transpose();
+    }
+    mean_translation /= static_cast<double>(poses.size());
+
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> eig{scatter};
+    const Eigen::Vector4d avg = eig.eigenvectors().col(3);
+    const Eigen::Quaterniond mean_quat =
+        Eigen::Quaterniond{avg(0), avg(1), avg(2), avg(3)}.normalized();
+
+    Eigen::Isometry3d out = Eigen::Isometry3d::Identity();
+    out.linear() = mean_quat.toRotationMatrix();
+    out.translation() = mean_translation;
+    return out;
+}
+
+bool within_depth_window(const Eigen::Isometry3d& anchor, const Eigen::Isometry3d& candidate) {
+    const double center_diff = (candidate.translation() - anchor.translation()).norm();
+    const double dot = std::clamp(anchor.linear().col(2).dot(candidate.linear().col(2)), -1., 1.);
+    const double axis_diff_deg = std::acos(dot) * kRadToDeg;
+    return center_diff <= kDepthMaxCenterDeviationM && axis_diff_deg <= kDepthMaxAxisDeviationDeg;
+}
+
 } // namespace
 
 struct TargetEstimator::Impl {
@@ -56,15 +96,53 @@ struct TargetEstimator::Impl {
     // 最近一次得到的位姿（底座系），本帧没有结果时沿用
     Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
 
+    DepthHubEstimator depth_hub;
+    Status depth_status = Status::kIdle;
+    Initialization::Clock::time_point depth_begin_time{};
+    std::vector<Eigen::Isometry3d> depth_window;
+    Eigen::Isometry3d depth_reference_pose = Eigen::Isometry3d::Identity();
+    std::array<Eigen::Vector3d, 6> last_hub_hex_corners{};
+    bool last_has_hub_hex = false;
+    std::size_t slot_cursor = 0;
+    bool advance_slot_on_next_start = false;
+
+    [[nodiscard]] Status current_status() const noexcept {
+        return config.mode == Mode::kDepth ? depth_status : initialization.status();
+    }
+
     std::expected<void, std::string>
         initialize(const std::string& mesh_path, const Config& new_config) {
         config = new_config;
+        if (config.threads > 0)
+            omp_set_num_threads(config.threads);
+
+        if (config.mode == Mode::kDepth) {
+            if (config.target_slots.empty())
+                return std::unexpected{"Parameter 'target_slots' must not be empty"};
+            for (int slot : config.target_slots) {
+                if (slot < 0 || slot >= 6) {
+                    return std::unexpected{
+                        "Slot index must be in [0, 5], got " + std::to_string(slot)};
+                }
+            }
+            auto depth_cfg = config.depth_hub;
+            depth_cfg.camera = config.camera;
+            if (const auto result = depth_hub.initialize(mesh_path, depth_cfg); !result)
+                return std::unexpected{
+                    "Failed to initialize depth hub estimator: " + result.error()};
+            slot_cursor = 0;
+            advance_slot_on_next_start = false;
+            depth_status = Status::kIdle;
+            depth_window.clear();
+            depth_reference_pose = Eigen::Isometry3d::Identity();
+            last_has_hub_hex = false;
+            return {};
+        }
+
         auto tracker_config = config.tracker;
         tracker_config.camera = config.camera;
-        if (config.threads > 0) {
+        if (config.threads > 0)
             config.detector.infer_threads = config.threads;
-            omp_set_num_threads(config.threads);
-        }
 
         if (const auto result = detector.initialize(config.detector); !result)
             return std::unexpected{"Failed to initialize the detector: " + result.error()};
@@ -105,20 +183,114 @@ struct TargetEstimator::Impl {
     }
 
     void start(Initialization::Clock::time_point now) noexcept {
+        if (config.mode == Mode::kDepth) {
+            if (advance_slot_on_next_start && !config.target_slots.empty()) {
+                slot_cursor = (slot_cursor + 1) % config.target_slots.size();
+                advance_slot_on_next_start = false;
+            }
+            depth_status = Status::kInitializing;
+            depth_begin_time = now;
+            depth_window.clear();
+            depth_reference_pose = Eigen::Isometry3d::Identity();
+            last_has_hub_hex = false;
+            pose = Eigen::Isometry3d::Identity();
+            return;
+        }
         initialization.start(now);
         tracker_started = false;
         pose = Eigen::Isometry3d::Identity();
     }
 
     void reset() noexcept {
+        if (config.mode == Mode::kDepth) {
+            depth_status = Status::kIdle;
+            slot_cursor = 0;
+            advance_slot_on_next_start = false;
+            depth_window.clear();
+            depth_reference_pose = Eigen::Isometry3d::Identity();
+            last_has_hub_hex = false;
+            pose = Eigen::Isometry3d::Identity();
+            return;
+        }
         initialization.reset();
         tracker_started = false;
         pose = Eigen::Isometry3d::Identity();
     }
 
+    auto update_depth(
+        const cv::Mat& depth, const Eigen::Isometry3d& camera_to_base,
+        Initialization::Clock::time_point now) -> Output {
+        const int active_slot = config.target_slots[slot_cursor];
+        if (depth_status == Status::kIdle || depth_status == Status::kFailed)
+            return Output{.status = depth_status, .target_slot = active_slot};
+
+        if (depth_status == Status::kReady) {
+            return Output{
+                .status = Status::kReady,
+                .reference_pose = depth_reference_pose,
+                .pose = depth_reference_pose,
+                .pose_valid = true,
+                .target_slot = active_slot,
+                .hub_hex_corners_base = last_hub_hex_corners,
+                .has_hub_hex = last_has_hub_hex};
+        }
+
+        if (now - depth_begin_time
+            > std::chrono::duration<double>{config.initialization.timeout_s}) {
+            depth_status = Status::kFailed;
+            return Output{.status = Status::kFailed, .target_slot = active_slot};
+        }
+
+        const auto frame_res = depth_hub.estimate(depth, camera_to_base, active_slot);
+        if (!frame_res) {
+            depth_window.clear();
+            return Output{
+                .status = Status::kInitializing,
+                .pose = pose,
+                .pose_valid = false,
+                .target_slot = active_slot};
+        }
+
+        pose = frame_res->unit_pose_base;
+        last_hub_hex_corners = frame_res->hub_hex_corners_base;
+        last_has_hub_hex = frame_res->has_hub_hex;
+
+        if (!depth_window.empty()
+            && !within_depth_window(depth_window.front(), frame_res->unit_pose_base))
+            depth_window.clear();
+        depth_window.push_back(frame_res->unit_pose_base);
+
+        if (static_cast<int>(depth_window.size()) >= config.initialization.confirmation_frames) {
+            const Eigen::Isometry3d fused = fuse_poses(depth_window);
+            depth_reference_pose = fused;
+            pose = fused;
+            depth_status = Status::kReady;
+            advance_slot_on_next_start = true;
+            return Output{
+                .status = Status::kReady,
+                .reference_pose = fused,
+                .pose = fused,
+                .pose_valid = true,
+                .target_slot = active_slot,
+                .hub_hex_corners_base = last_hub_hex_corners,
+                .has_hub_hex = last_has_hub_hex};
+        }
+
+        return Output{
+            .status = Status::kInitializing,
+            .pose = frame_res->unit_pose_base,
+            .pose_valid = true,
+            .target_slot = active_slot,
+            .hub_hex_corners_base = last_hub_hex_corners,
+            .has_hub_hex = last_has_hub_hex};
+    }
+
     auto update(
         const cv::Mat& bgr, const cv::Mat& depth, const Eigen::Isometry3d& camera_to_base,
         Initialization::Clock::time_point now) -> Output {
+        if (config.mode == Mode::kDepth)
+            return update_depth(depth, camera_to_base, now);
+
         const auto status = initialization.status();
         if (status != Status::kInitializing && status != Status::kReady)
             return Output{.status = status};
@@ -179,7 +351,7 @@ auto TargetEstimator::update(
     Clock::time_point now) noexcept -> Output try {
     return pimpl_->update(bgr, depth, camera_to_base, now);
 } catch (const std::exception&) {
-    return Output{.status = pimpl_->initialization.status()};
+    return Output{.status = pimpl_->current_status()};
 }
 
 TargetEstimator::TargetEstimator() noexcept

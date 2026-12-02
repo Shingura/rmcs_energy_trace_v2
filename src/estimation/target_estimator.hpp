@@ -1,12 +1,16 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <expected>
 #include <string>
+#include <vector>
 
 #include <eigen3/Eigen/Geometry>
 #include <opencv2/core/mat.hpp>
 
 #include "detection/detector.hpp"
+#include "estimation/depth_hub_estimator.hpp"
 #include "estimation/initialization.hpp"
 #include "geometry/camera.hpp"
 #include "registration/registration.hpp"
@@ -39,12 +43,19 @@ public:
         double min_closed_end_observed_ratio = 0.8;
     };
 
+    enum class Mode : std::uint8_t { kVision, kDepth };
+
     struct Config {
+        Mode mode = Mode::kVision;
         // 彩色图和深度图共用这组参数（深度图已对齐到彩色图）。同时用于配准、跟踪和检测框裁剪
         geometry::Camera camera;
         // 线程数上限，同时用于推理和 OpenMP（配准、跟踪、深度检查）。0 表示不限制。
         // 实机上还有机械臂控制等组件，视觉不该占满所有核
         int threads = 0;
+
+        // 纯深度模式目标槽位序列：0 为正上方 12 点，顺时针每 60° 递增
+        std::vector<int> target_slots = {0};
+        DepthHubEstimator::Config depth_hub;
 
         detection::Detector::Config detector;
         registration::Registration::Config registration;
@@ -66,6 +77,9 @@ public:
         // 本帧估计的位姿（底座系）与是否可信。成功之后机械臂不再采用它
         Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
         bool pose_valid = false;
+        int target_slot = -1;
+        std::array<Eigen::Vector3d, 6> hub_hex_corners_base{};
+        bool has_hub_hex = false;
     };
 
     // mesh_path 供配准使用，检测网络和 M3T 模型目录见各自 Config 中的路径。
