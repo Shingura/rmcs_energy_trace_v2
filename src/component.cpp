@@ -55,6 +55,34 @@ public:
         register_input("/remote/switch/left", switch_left_, false);
         register_input("/remote/switch/right", switch_right_, false);
 
+        const auto mode_str = get_parameter_or<std::string>("mode", "depth");
+        if (mode_str == "depth") {
+            mode_ = estimation::TargetEstimator::Mode::kDepth;
+        } else if (mode_str == "vision") {
+            mode_ = estimation::TargetEstimator::Mode::kVision;
+        } else {
+            throw std::runtime_error{
+                "Parameter 'mode' must be 'depth' or 'vision', got '" + mode_str + "'"};
+        }
+
+        const auto slot_params = get_parameter_or<std::vector<std::int64_t>>(
+            "target_slots", std::vector<std::int64_t>{0});
+        if (slot_params.empty())
+            throw std::runtime_error{"Parameter 'target_slots' must not be empty"};
+        target_slots_.reserve(slot_params.size());
+        std::string slots_desc;
+        for (const auto slot : slot_params) {
+            if (slot < 0 || slot >= 6) {
+                throw std::runtime_error{
+                    "Parameter 'target_slots' elements must be in [0, 5], got "
+                    + std::to_string(slot)};
+            }
+            target_slots_.push_back(static_cast<int>(slot));
+            if (!slots_desc.empty())
+                slots_desc += ',';
+            slots_desc += std::to_string(slot);
+        }
+
         network_path_ = get_parameter_or<std::string>("network_path", "");
         mesh_path_ = get_parameter_or<std::string>("mesh_path", "");
         model_dir_ = get_parameter_or<std::string>("model_dir", "");
@@ -63,16 +91,22 @@ public:
         // 留空时用包安装后的 share 目录，路径随 install 位置变化
         const auto share = std::filesystem::path{
             ament_index_cpp::get_package_share_directory("rmcs_energy_trace_v2")};
-        if (network_path_.empty())
-            network_path_ = (share / "assets" / "yolo11n_seg_v1.xml").string();
         if (mesh_path_.empty())
             mesh_path_ = (share / "meshes" / "energy_unit.stl").string();
-        if (model_dir_.empty())
-            model_dir_ = (share / "assets").string();
-
-        RCLCPP_INFO(
-            get_logger(), "network='%s' mesh='%s' model_dir='%s'", network_path_.c_str(),
-            mesh_path_.c_str(), model_dir_.c_str());
+        if (mode_ == estimation::TargetEstimator::Mode::kVision) {
+            if (network_path_.empty())
+                network_path_ = (share / "assets" / "yolo11n_seg_v1.xml").string();
+            if (model_dir_.empty())
+                model_dir_ = (share / "assets").string();
+            RCLCPP_INFO(
+                get_logger(), "mode='%s' slots=[%s] network='%s' mesh='%s' model_dir='%s'",
+                mode_str.c_str(), slots_desc.c_str(), network_path_.c_str(), mesh_path_.c_str(),
+                model_dir_.c_str());
+        } else {
+            RCLCPP_INFO(
+                get_logger(), "mode='%s' slots=[%s] mesh='%s'", mode_str.c_str(),
+                slots_desc.c_str(), mesh_path_.c_str());
+        }
 
         const auto camera_translation = get_parameter_or<std::vector<double>>(
             "camera_translation", std::vector<double>{0., 0., 0.});
@@ -85,17 +119,22 @@ public:
             camera_translation[0], camera_translation[1], camera_translation[2], camera_rpy[0],
             camera_rpy[1], camera_rpy[2]);
 
-        auto config = detection::Detector::Config{};
-        config.network_path = network_path_;
-        config.infer_threads = threads_;
+        if (mode_ == estimation::TargetEstimator::Mode::kVision) {
+            auto config = detection::Detector::Config{};
+            config.network_path = network_path_;
+            config.infer_threads = threads_;
 
-        if (const auto initialized = detector_.initialize(config); !initialized)
-            throw std::runtime_error{initialized.error()};
+            if (const auto initialized = detector_.initialize(config); !initialized)
+                throw std::runtime_error{initialized.error()};
+        }
 
         const auto mesh = geometry::load_binary_stl(mesh_path_);
         if (!mesh)
             throw std::runtime_error{mesh.error()};
         unit_marker_template_ = make_unit_marker_template(*mesh);
+        unit_mesh_vertices_.reserve(mesh->triangles.size() * 3);
+        for (const auto& triangle : mesh->triangles)
+            unit_mesh_vertices_.insert(unit_mesh_vertices_.end(), triangle.begin(), triangle.end());
 
         detection_image_pub_ =
             create_publisher<sensor_msgs::msg::Image>("/energy_trace/detection_image", 1);
@@ -156,7 +195,7 @@ private:
 
     // 在工作线程按状态变化或固定周期打印估计结果
     void log_estimation(
-        estimation::Initialization::Status status, bool pose_valid,
+        estimation::Initialization::Status status, bool pose_valid, int target_slot,
         const Eigen::Isometry3d& pose) const {
         if (status == estimation::Initialization::Status::kReady || pose_valid) {
             const Eigen::Vector3d t = pose.translation();
@@ -164,13 +203,13 @@ private:
             const auto q = Eigen::Quaterniond{pose.linear()};
             RCLCPP_INFO(
                 get_logger(),
-                "status=%s valid=%d t=[%.4f, %.4f, %.4f] z=[%.3f, %.3f, %.3f] "
+                "slot=%d status=%s valid=%d t=[%.4f, %.4f, %.4f] z=[%.3f, %.3f, %.3f] "
                 "q=[%.3f, %.3f, %.3f, %.3f]",
-                status_name(status), static_cast<int>(pose_valid), t.x(), t.y(), t.z(), z.x(),
-                z.y(), z.z(), q.w(), q.x(), q.y(), q.z());
+                target_slot, status_name(status), static_cast<int>(pose_valid), t.x(), t.y(), t.z(),
+                z.x(), z.y(), z.z(), q.w(), q.x(), q.y(), q.z());
         } else {
             RCLCPP_INFO(
-                get_logger(), "status=%s valid=%d", status_name(status),
+                get_logger(), "slot=%d status=%s valid=%d", target_slot, status_name(status),
                 static_cast<int>(pose_valid));
         }
     }
@@ -344,10 +383,13 @@ private:
     // 初始化 estimator
     void initialize_estimator(const geometry::Camera& camera) {
         estimator_initialized_ = true;
+        camera_ = camera;
 
         auto config = estimation::TargetEstimator::Config{};
+        config.mode = mode_;
         config.camera = camera;
         config.threads = threads_;
+        config.target_slots = target_slots_;
         config.detector.network_path = network_path_;
         config.tracker.model_dir = model_dir_;
 
@@ -358,6 +400,74 @@ private:
             RCLCPP_INFO(
                 get_logger(), "Target estimator initialized, %dx%d", camera.width, camera.height);
         }
+    }
+
+    void publish_depth_overlay(
+        const camera::Frame& frame, const estimation::TargetEstimator::Output& output,
+        bool has_pose, const Eigen::Isometry3d& output_pose) const {
+        if (detection_image_pub_->get_subscription_count() == 0)
+            return;
+
+        auto display = cv_bridge::CvImage{};
+        display.header.stamp = frame.stamp;
+        display.header.frame_id = frame.frame_id;
+        display.encoding = sensor_msgs::image_encodings::BGR8;
+        display.image = frame.bgr.clone();
+
+        const Eigen::Isometry3d base_to_cam = camera_to_base_.inverse();
+        if (output.has_hub_hex) {
+            std::vector<cv::Point> hex_pts;
+            hex_pts.reserve(6);
+            for (const auto& corner_base : output.hub_hex_corners_base) {
+                const Eigen::Vector3d p_cam = base_to_cam * corner_base;
+                if (p_cam.z() <= 0.01)
+                    continue;
+                hex_pts.emplace_back(
+                    static_cast<int>(std::lround(camera_.fx * p_cam.x() / p_cam.z() + camera_.cx)),
+                    static_cast<int>(std::lround(camera_.fy * p_cam.y() / p_cam.z() + camera_.cy)));
+            }
+            if (hex_pts.size() >= 3) {
+                cv::polylines(
+                    display.image, std::vector<std::vector<cv::Point>>{std::move(hex_pts)}, true,
+                    {255, 255, 0}, 2, cv::LINE_AA);
+            }
+        }
+
+        if (has_pose) {
+            const Eigen::Isometry3d unit_cam = base_to_cam * output_pose;
+            const Eigen::Matrix3f rot = unit_cam.linear().cast<float>();
+            const Eigen::Vector3f trans = unit_cam.translation().cast<float>();
+            std::vector<cv::Point2f> proj;
+            proj.reserve(unit_mesh_vertices_.size());
+            for (const auto& vertex : unit_mesh_vertices_) {
+                const Eigen::Vector3f p = rot * vertex + trans;
+                if (p.z() <= 0.01f)
+                    continue;
+                proj.emplace_back(
+                    static_cast<float>(camera_.fx) * p.x() / p.z() + static_cast<float>(camera_.cx),
+                    static_cast<float>(camera_.fy) * p.y() / p.z()
+                        + static_cast<float>(camera_.cy));
+            }
+            if (!proj.empty()) {
+                std::vector<cv::Point2f> hull_f;
+                cv::convexHull(proj, hull_f);
+                std::vector<cv::Point> hull{hull_f.begin(), hull_f.end()};
+                const cv::Scalar color = output.status == estimation::Initialization::Status::kReady
+                                           ? cv::Scalar{0, 220, 0}
+                                           : cv::Scalar{0, 255, 255};
+                cv::polylines(
+                    display.image, std::vector<std::vector<cv::Point>>{std::move(hull)}, true,
+                    color, 2, cv::LINE_AA);
+            }
+        }
+
+        const auto label =
+            std::format("depth slot={} {}", output.target_slot, status_name(output.status));
+        const cv::Point origin{8, 22};
+        cv::putText(display.image, label, origin, cv::FONT_HERSHEY_SIMPLEX, 0.6, {0, 0, 0}, 3);
+        cv::putText(
+            display.image, label, origin, cv::FONT_HERSHEY_SIMPLEX, 0.6, {255, 255, 255}, 1);
+        detection_image_pub_->publish(*display.toImageMsg());
     }
 
     // 在相机回调线程中写入帧队列
@@ -469,9 +579,12 @@ private:
             const auto steady_now = Clock::now();
 
             if (status_changed || !last_log_time || steady_now - *last_log_time >= kLogPeriod) {
-                log_estimation(output.status, output.pose_valid, output_pose);
+                log_estimation(output.status, output.pose_valid, output.target_slot, output_pose);
                 last_log_time = steady_now;
             }
+
+            if (mode_ == estimation::TargetEstimator::Mode::kDepth)
+                publish_depth_overlay(queued_frame->frame, output, has_pose, output_pose);
 
             if (has_pose) {
                 publish_pose(queued_frame->frame.stamp, output_pose);
@@ -499,6 +612,9 @@ private:
             initialize_estimator(frame.camera);
 
         push_frame(frame, stamp);
+
+        if (mode_ != estimation::TargetEstimator::Mode::kVision)
+            return;
 
         // 对彩色图进行检测
         const auto detections = detector_.detect(frame.bgr);
@@ -537,6 +653,11 @@ private:
     OutputInterface<int> status_;
     OutputInterface<bool> is_pose_valid_;
     OutputInterface<Eigen::Isometry3d> pose_;
+
+    estimation::TargetEstimator::Mode mode_ = estimation::TargetEstimator::Mode::kDepth;
+    std::vector<int> target_slots_{0};
+    geometry::Camera camera_;
+    std::vector<Eigen::Vector3f> unit_mesh_vertices_;
 
     std::string network_path_;
     std::string mesh_path_;
