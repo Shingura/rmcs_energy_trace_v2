@@ -30,6 +30,7 @@ public:
         std::size_t surface_sample_count = 6000;
         std::uint32_t sample_seed = 42;
         std::uint32_t ransac_seed = 2026;
+        bool use_icp = false;
     };
 
     struct FrameResult {

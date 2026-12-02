@@ -86,6 +86,17 @@ public:
         mesh_path_ = get_parameter_or<std::string>("mesh_path", "");
         model_dir_ = get_parameter_or<std::string>("model_dir", "");
         threads_ = get_parameter_or<int>("threads", 4);
+        use_icp_ = get_parameter_or<bool>("use_icp", false);
+        depth_confirmation_.confirmation_frames = get_parameter_or<int>(
+            "depth_confirmation_frames", depth_confirmation_.confirmation_frames);
+        depth_confirmation_.timeout_s =
+            get_parameter_or<double>("depth_timeout_s", depth_confirmation_.timeout_s);
+        depth_confirmation_.max_center_deviation = get_parameter_or<double>(
+            "depth_max_center_deviation", depth_confirmation_.max_center_deviation);
+        depth_confirmation_.max_axis_deviation_deg = get_parameter_or<double>(
+            "depth_max_axis_deviation_deg", depth_confirmation_.max_axis_deviation_deg);
+        depth_confirmation_.max_consecutive_misses = get_parameter_or<int>(
+            "depth_max_consecutive_misses", depth_confirmation_.max_consecutive_misses);
 
         // 留空时用包安装后的 share 目录，路径随 install 位置变化
         const auto share = std::filesystem::path{
@@ -103,8 +114,8 @@ public:
                 model_dir_.c_str());
         } else {
             RCLCPP_INFO(
-                get_logger(), "mode='%s' slots=[%s] mesh='%s'", mode_str.c_str(),
-                slots_desc.c_str(), mesh_path_.c_str());
+                get_logger(), "mode='%s' slots=[%s] use_icp=%s mesh='%s'", mode_str.c_str(),
+                slots_desc.c_str(), use_icp_ ? "true" : "false", mesh_path_.c_str());
         }
 
         const auto camera_translation = get_parameter_or<std::vector<double>>(
@@ -393,6 +404,8 @@ private:
         config.camera = camera;
         config.threads = threads_;
         config.target_slots = target_slots_;
+        config.depth_hub.use_icp = use_icp_;
+        config.depth_confirmation = depth_confirmation_;
         config.detector.network_path = network_path_;
         config.tracker.model_dir = model_dir_;
 
@@ -663,6 +676,8 @@ private:
 
     estimation::TargetEstimator::Mode mode_ = estimation::TargetEstimator::Mode::kDepth;
     std::vector<int> target_slots_{0};
+    bool use_icp_ = false;
+    estimation::TargetEstimator::DepthConfirmationConfig depth_confirmation_{};
     geometry::Camera camera_;
     std::vector<Eigen::Vector3f> unit_mesh_vertices_;
 

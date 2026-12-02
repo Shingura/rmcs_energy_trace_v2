@@ -45,6 +45,14 @@ public:
 
     enum class Mode : std::uint8_t { kVision, kDepth };
 
+    struct DepthConfirmationConfig {
+        int confirmation_frames = 8;
+        double timeout_s = 5.0;
+        double max_center_deviation = 0.020;
+        double max_axis_deviation_deg = 8.0;
+        int max_consecutive_misses = 3;
+    };
+
     struct Config {
         Mode mode = Mode::kVision;
         // 彩色图和深度图共用这组参数（深度图已对齐到彩色图）。同时用于配准、跟踪和检测框裁剪
@@ -56,6 +64,7 @@ public:
         // 纯深度模式目标槽位序列：0 为正上方 12 点，顺时针每 60° 递增
         std::vector<int> target_slots = {0};
         DepthHubEstimator::Config depth_hub;
+        DepthConfirmationConfig depth_confirmation;
 
         detection::Detector::Config detector;
         registration::Registration::Config registration;

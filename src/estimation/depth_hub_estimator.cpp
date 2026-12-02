@@ -665,6 +665,16 @@ struct DepthHubEstimator::Impl {
 
     std::expected<void, std::string>
         initialize(const std::string& mesh_path, const Config& new_config) {
+        model_points.clear();
+        model_normals.clear();
+        model_cloud.reset();
+
+        if (!new_config.use_icp) {
+            config = new_config;
+            initialized = true;
+            return {};
+        }
+
         const auto mesh = geometry::load_binary_stl(mesh_path);
         if (!mesh)
             return std::unexpected{mesh.error()};
@@ -675,8 +685,6 @@ struct DepthHubEstimator::Impl {
         if (exterior->empty())
             return std::unexpected{"Exterior model cloud is empty"};
 
-        model_points.clear();
-        model_normals.clear();
         model_points.reserve(exterior->size());
         model_normals.reserve(exterior->size());
         model_cloud = std::make_shared<XyzCloud>();
@@ -721,6 +729,9 @@ struct DepthHubEstimator::Impl {
         result.icp_fallback = true;
         result.hub_hex_corners_base = hub->hex_corners_base;
         result.has_hub_hex = true;
+
+        if (!config.use_icp)
+            return result;
 
         const auto pts_scene = crop_slot_scene_points(
             depth, comp->mask, *hub, init_pose_base, config.camera, camera_to_base);

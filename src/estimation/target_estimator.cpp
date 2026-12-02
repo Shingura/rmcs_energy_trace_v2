@@ -23,8 +23,6 @@ namespace rmcs_energy_trace_v2::estimation {
 namespace {
 
 constexpr double kRadToDeg = 180. / std::numbers::pi;
-constexpr double kDepthMaxCenterDeviationM = 0.008;
-constexpr double kDepthMaxAxisDeviationDeg = 5.0;
 
 auto to_roi(const cv::Rect2f& box, const geometry::Camera& camera) -> cv::Rect2i {
     const auto rect = cv::Rect2i{
@@ -76,11 +74,13 @@ Eigen::Isometry3d fuse_poses(const std::vector<Eigen::Isometry3d>& poses) {
     return out;
 }
 
-bool within_depth_window(const Eigen::Isometry3d& anchor, const Eigen::Isometry3d& candidate) {
+bool within_depth_window(
+    const Eigen::Isometry3d& anchor, const Eigen::Isometry3d& candidate,
+    const TargetEstimator::DepthConfirmationConfig& cfg) {
     const double center_diff = (candidate.translation() - anchor.translation()).norm();
     const double dot = std::clamp(anchor.linear().col(2).dot(candidate.linear().col(2)), -1., 1.);
     const double axis_diff_deg = std::acos(dot) * kRadToDeg;
-    return center_diff <= kDepthMaxCenterDeviationM && axis_diff_deg <= kDepthMaxAxisDeviationDeg;
+    return center_diff <= cfg.max_center_deviation && axis_diff_deg <= cfg.max_axis_deviation_deg;
 }
 
 } // namespace
@@ -107,6 +107,7 @@ struct TargetEstimator::Impl {
     bool last_has_hub_hex = false;
     std::size_t slot_cursor = 0;
     bool advance_slot_on_next_start = false;
+    int depth_consecutive_misses = 0;
 
     [[nodiscard]] Status current_status() const noexcept {
         return config.mode == Mode::kDepth ? depth_status : initialization.status();
@@ -127,6 +128,17 @@ struct TargetEstimator::Impl {
                         "Slot index must be in [0, 5], got " + std::to_string(slot)};
                 }
             }
+            if (config.depth_confirmation.confirmation_frames <= 0) {
+                return std::unexpected{
+                    "Parameter 'depth_confirmation_frames' must be positive"};
+            }
+            if (config.depth_confirmation.timeout_s <= 0.0) {
+                return std::unexpected{"Parameter 'depth_timeout_s' must be positive"};
+            }
+            if (config.depth_confirmation.max_consecutive_misses < 0) {
+                return std::unexpected{
+                    "Parameter 'depth_max_consecutive_misses' must be non-negative"};
+            }
             auto depth_cfg = config.depth_hub;
             depth_cfg.camera = config.camera;
             if (const auto result = depth_hub.initialize(mesh_path, depth_cfg); !result)
@@ -137,6 +149,7 @@ struct TargetEstimator::Impl {
             depth_status = Status::kIdle;
             depth_window.clear();
             depth_hub_window.clear();
+            depth_consecutive_misses = 0;
             depth_reference_pose = Eigen::Isometry3d::Identity();
             depth_hub_reference_pose = Eigen::Isometry3d::Identity();
             last_has_hub_hex = false;
@@ -196,6 +209,7 @@ struct TargetEstimator::Impl {
             depth_begin_time = now;
             depth_window.clear();
             depth_hub_window.clear();
+            depth_consecutive_misses = 0;
             depth_reference_pose = Eigen::Isometry3d::Identity();
             depth_hub_reference_pose = Eigen::Isometry3d::Identity();
             last_has_hub_hex = false;
@@ -214,6 +228,7 @@ struct TargetEstimator::Impl {
             advance_slot_on_next_start = false;
             depth_window.clear();
             depth_hub_window.clear();
+            depth_consecutive_misses = 0;
             depth_reference_pose = Eigen::Isometry3d::Identity();
             depth_hub_reference_pose = Eigen::Isometry3d::Identity();
             last_has_hub_hex = false;
@@ -246,15 +261,18 @@ struct TargetEstimator::Impl {
         }
 
         if (now - depth_begin_time
-            > std::chrono::duration<double>{config.initialization.timeout_s}) {
+            > std::chrono::duration<double>{config.depth_confirmation.timeout_s}) {
             depth_status = Status::kFailed;
             return Output{.status = Status::kFailed, .target_slot = active_slot};
         }
 
         const auto frame_res = depth_hub.estimate(depth, camera_to_base, active_slot);
         if (!frame_res) {
-            depth_window.clear();
-            depth_hub_window.clear();
+            ++depth_consecutive_misses;
+            if (depth_consecutive_misses > config.depth_confirmation.max_consecutive_misses) {
+                depth_window.clear();
+                depth_hub_window.clear();
+            }
             return Output{
                 .status = Status::kInitializing,
                 .pose = pose,
@@ -266,15 +284,31 @@ struct TargetEstimator::Impl {
         last_hub_hex_corners = frame_res->hub_hex_corners_base;
         last_has_hub_hex = frame_res->has_hub_hex;
 
-        if (!depth_window.empty()
-            && !within_depth_window(depth_window.front(), frame_res->unit_pose_base)) {
-            depth_window.clear();
-            depth_hub_window.clear();
+        if (!depth_window.empty()) {
+            const Eigen::Isometry3d anchor = fuse_poses(depth_window);
+            if (!within_depth_window(anchor, frame_res->unit_pose_base, config.depth_confirmation)) {
+                ++depth_consecutive_misses;
+                if (depth_consecutive_misses <= config.depth_confirmation.max_consecutive_misses) {
+                    return Output{
+                        .status = Status::kInitializing,
+                        .pose = frame_res->unit_pose_base,
+                        .pose_valid = true,
+                        .hub_pose = frame_res->hub_pose_base,
+                        .hub_pose_valid = true,
+                        .target_slot = active_slot,
+                        .hub_hex_corners_base = last_hub_hex_corners,
+                        .has_hub_hex = last_has_hub_hex};
+                }
+                depth_window.clear();
+                depth_hub_window.clear();
+            }
         }
+        depth_consecutive_misses = 0;
         depth_window.push_back(frame_res->unit_pose_base);
         depth_hub_window.push_back(frame_res->hub_pose_base);
 
-        if (static_cast<int>(depth_window.size()) >= config.initialization.confirmation_frames) {
+        if (static_cast<int>(depth_window.size())
+            >= config.depth_confirmation.confirmation_frames) {
             const Eigen::Isometry3d fused = fuse_poses(depth_window);
             const Eigen::Isometry3d fused_hub = fuse_poses(depth_hub_window);
             depth_reference_pose = fused;
