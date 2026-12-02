@@ -100,7 +100,9 @@ struct TargetEstimator::Impl {
     Status depth_status = Status::kIdle;
     Initialization::Clock::time_point depth_begin_time{};
     std::vector<Eigen::Isometry3d> depth_window;
+    std::vector<Eigen::Isometry3d> depth_hub_window;
     Eigen::Isometry3d depth_reference_pose = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d depth_hub_reference_pose = Eigen::Isometry3d::Identity();
     std::array<Eigen::Vector3d, 6> last_hub_hex_corners{};
     bool last_has_hub_hex = false;
     std::size_t slot_cursor = 0;
@@ -134,7 +136,9 @@ struct TargetEstimator::Impl {
             advance_slot_on_next_start = false;
             depth_status = Status::kIdle;
             depth_window.clear();
+            depth_hub_window.clear();
             depth_reference_pose = Eigen::Isometry3d::Identity();
+            depth_hub_reference_pose = Eigen::Isometry3d::Identity();
             last_has_hub_hex = false;
             return {};
         }
@@ -191,7 +195,9 @@ struct TargetEstimator::Impl {
             depth_status = Status::kInitializing;
             depth_begin_time = now;
             depth_window.clear();
+            depth_hub_window.clear();
             depth_reference_pose = Eigen::Isometry3d::Identity();
+            depth_hub_reference_pose = Eigen::Isometry3d::Identity();
             last_has_hub_hex = false;
             pose = Eigen::Isometry3d::Identity();
             return;
@@ -207,7 +213,9 @@ struct TargetEstimator::Impl {
             slot_cursor = 0;
             advance_slot_on_next_start = false;
             depth_window.clear();
+            depth_hub_window.clear();
             depth_reference_pose = Eigen::Isometry3d::Identity();
+            depth_hub_reference_pose = Eigen::Isometry3d::Identity();
             last_has_hub_hex = false;
             pose = Eigen::Isometry3d::Identity();
             return;
@@ -230,6 +238,8 @@ struct TargetEstimator::Impl {
                 .reference_pose = depth_reference_pose,
                 .pose = depth_reference_pose,
                 .pose_valid = true,
+                .hub_pose = depth_hub_reference_pose,
+                .hub_pose_valid = true,
                 .target_slot = active_slot,
                 .hub_hex_corners_base = last_hub_hex_corners,
                 .has_hub_hex = last_has_hub_hex};
@@ -244,6 +254,7 @@ struct TargetEstimator::Impl {
         const auto frame_res = depth_hub.estimate(depth, camera_to_base, active_slot);
         if (!frame_res) {
             depth_window.clear();
+            depth_hub_window.clear();
             return Output{
                 .status = Status::kInitializing,
                 .pose = pose,
@@ -256,13 +267,18 @@ struct TargetEstimator::Impl {
         last_has_hub_hex = frame_res->has_hub_hex;
 
         if (!depth_window.empty()
-            && !within_depth_window(depth_window.front(), frame_res->unit_pose_base))
+            && !within_depth_window(depth_window.front(), frame_res->unit_pose_base)) {
             depth_window.clear();
+            depth_hub_window.clear();
+        }
         depth_window.push_back(frame_res->unit_pose_base);
+        depth_hub_window.push_back(frame_res->hub_pose_base);
 
         if (static_cast<int>(depth_window.size()) >= config.initialization.confirmation_frames) {
             const Eigen::Isometry3d fused = fuse_poses(depth_window);
+            const Eigen::Isometry3d fused_hub = fuse_poses(depth_hub_window);
             depth_reference_pose = fused;
+            depth_hub_reference_pose = fused_hub;
             pose = fused;
             depth_status = Status::kReady;
             advance_slot_on_next_start = true;
@@ -271,6 +287,8 @@ struct TargetEstimator::Impl {
                 .reference_pose = fused,
                 .pose = fused,
                 .pose_valid = true,
+                .hub_pose = fused_hub,
+                .hub_pose_valid = true,
                 .target_slot = active_slot,
                 .hub_hex_corners_base = last_hub_hex_corners,
                 .has_hub_hex = last_has_hub_hex};
@@ -280,6 +298,8 @@ struct TargetEstimator::Impl {
             .status = Status::kInitializing,
             .pose = frame_res->unit_pose_base,
             .pose_valid = true,
+            .hub_pose = frame_res->hub_pose_base,
+            .hub_pose_valid = true,
             .target_slot = active_slot,
             .hub_hex_corners_base = last_hub_hex_corners,
             .has_hub_hex = last_has_hub_hex};

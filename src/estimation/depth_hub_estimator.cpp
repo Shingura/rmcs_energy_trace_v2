@@ -548,6 +548,16 @@ std::optional<FrontHubPlane> fit_hub_front_m2(
     return out;
 }
 
+Eigen::Isometry3d compute_hub_pose_base(
+    const FrontHubPlane& hub, const DepthHubEstimator::Config& config) noexcept {
+    Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+    pose.linear().col(0) = -hub.e_right;
+    pose.linear().col(1) = hub.n_base;
+    pose.linear().col(2) = hub.e_up;
+    pose.translation() = hub.c_front_base - config.hub_front_offset_m * hub.n_base;
+    return pose;
+}
+
 Eigen::Isometry3d compute_slot_pose_base(
     const FrontHubPlane& hub, const DepthHubEstimator::Config& config, int target_slot) noexcept {
     const Eigen::Vector3d c_hub_base = hub.c_front_base - config.hub_front_offset_m * hub.n_base;
@@ -706,6 +716,7 @@ struct DepthHubEstimator::Impl {
         const Eigen::Isometry3d init_pose_base = compute_slot_pose_base(*hub, config, target_slot);
 
         FrameResult result;
+        result.hub_pose_base = compute_hub_pose_base(*hub, config);
         result.unit_pose_base = init_pose_base;
         result.icp_fallback = true;
         result.hub_hex_corners_base = hub->hex_corners_base;

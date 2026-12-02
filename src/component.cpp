@@ -37,8 +37,6 @@
 
 namespace rmcs_energy_trace_v2 {
 
-// 接入相机、检测、目标估计器与遥控器。估计器在首帧拿到真实内参后初始化，
-// 由工作线程逐帧推进，主线程响应遥控器双下解锁/复位、左上右下启动并输出最近估计结果。
 class EnergyTraceComponent final
     : public rmcs_executor::Component
     , public rclcpp::Node {
@@ -50,8 +48,9 @@ public:
         register_output("/energy_trace/status", status_, 0);
         register_output("/energy_trace/is_pose_valid", is_pose_valid_, false);
         register_output("/energy_trace/pose", pose_, Eigen::Isometry3d::Identity());
+        register_output("/energy_trace/is_hub_pose_valid", is_hub_pose_valid_, false);
+        register_output("/energy_trace/hub_pose", hub_pose_, Eigen::Isometry3d::Identity());
 
-        // 遥控器不是必须的：没有接遥控器时，跳过开关读取
         register_input("/remote/switch/left", switch_left_, false);
         register_input("/remote/switch/right", switch_right_, false);
 
@@ -162,6 +161,8 @@ public:
         *status_ = latest_estimation_result_.status;
         *is_pose_valid_ = latest_estimation_result_.is_pose_valid;
         *pose_ = latest_estimation_result_.pose;
+        *is_hub_pose_valid_ = latest_estimation_result_.is_hub_pose_valid;
+        *hub_pose_ = latest_estimation_result_.hub_pose;
     }
 
 private:
@@ -178,6 +179,8 @@ private:
         int status = static_cast<int>(estimation::Initialization::Status::kIdle);
         bool is_pose_valid = false;
         Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+        bool is_hub_pose_valid = false;
+        Eigen::Isometry3d hub_pose = Eigen::Isometry3d::Identity();
     };
 
     // 主线程发往工作线程的控制指令
@@ -571,6 +574,8 @@ private:
                 latest_estimation_result_.status = static_cast<int>(output.status);
                 latest_estimation_result_.is_pose_valid = output.pose_valid;
                 latest_estimation_result_.pose = output_pose;
+                latest_estimation_result_.is_hub_pose_valid = output.hub_pose_valid;
+                latest_estimation_result_.hub_pose = output.hub_pose;
             }
 
             const auto status_changed = output.status != last_status;
@@ -653,6 +658,8 @@ private:
     OutputInterface<int> status_;
     OutputInterface<bool> is_pose_valid_;
     OutputInterface<Eigen::Isometry3d> pose_;
+    OutputInterface<bool> is_hub_pose_valid_;
+    OutputInterface<Eigen::Isometry3d> hub_pose_;
 
     estimation::TargetEstimator::Mode mode_ = estimation::TargetEstimator::Mode::kDepth;
     std::vector<int> target_slots_{0};

@@ -33,6 +33,7 @@ public:
     };
 
     struct FrameResult {
+        Eigen::Isometry3d hub_pose_base = Eigen::Isometry3d::Identity();
         Eigen::Isometry3d unit_pose_base = Eigen::Isometry3d::Identity();
         bool icp_fallback = false;
         std::array<Eigen::Vector3d, 6> hub_hex_corners_base{};

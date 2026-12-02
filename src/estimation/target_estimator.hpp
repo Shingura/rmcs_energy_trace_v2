@@ -77,6 +77,8 @@ public:
         // 本帧估计的位姿（底座系）与是否可信。成功之后机械臂不再采用它
         Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
         bool pose_valid = false;
+        Eigen::Isometry3d hub_pose = Eigen::Isometry3d::Identity();
+        bool hub_pose_valid = false;
         int target_slot = -1;
         std::array<Eigen::Vector3d, 6> hub_hex_corners_base{};
         bool has_hub_hex = false;
